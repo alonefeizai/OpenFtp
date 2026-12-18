@@ -149,10 +149,30 @@ enum Archive {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    /// 归档根目录（与 FTP 收件目录 Documents/FTP 分开）
-    static var root: URL { documents.appendingPathComponent("归档", isDirectory: true) }
-    /// 照片缩略图缓存目录（点开头，扫描时跳过）
-    static var thumbsRoot: URL { root.appendingPathComponent(".thumbs", isDirectory: true) }
+    static var caches: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    }
+
+    /// 素材根目录：直接就是 FTP 目录 Documents/FTP（2026-12-19 起）。
+    /// 好处：FTP 客户端连上来看到的就是最终存储树，日期子目录也建在这里，
+    /// 不再出现「传到 FTP 又被搬去 归档、客户端那边看着是空的」的割裂感。
+    static var root: URL { documents.appendingPathComponent("FTP", isDirectory: true) }
+
+    /// 旧版（1.0.0 build 5 及以前）的归档目录：仅只读兼容，不再写入、也不迁移老文件
+    static var legacyRoot: URL { documents.appendingPathComponent("归档", isDirectory: true) }
+    /// 封面/缩略图缓存根：App 私有的 Library/Caches（「文件」App 看不到，也不属于用户素材）。
+    /// 系统在空间紧张时可能回收 Caches，丢了会自动重新生成。
+    static var cacheRoot: URL { caches.appendingPathComponent("OpenFtpCovers", isDirectory: true) }
+    /// 照片缩略图缓存：按素材的日期子目录镜像分桶，如 photo/2026-12-19/<hash>.jpg
+    static var photoCacheRoot: URL { cacheRoot.appendingPathComponent("photo", isDirectory: true) }
+    /// 视频封面缓存：同样按日期子目录镜像，如 video/2026-12-19_video/<原名>.jpg
+    static var videoCacheRoot: URL { cacheRoot.appendingPathComponent("video", isDirectory: true) }
+
+    /// 素材所在的日期子目录名（缓存按它镜像分桶，方便整目录一起清理）
+    static func bucket(of file: URL) -> String {
+        let name = file.deletingLastPathComponent().lastPathComponent
+        return name.isEmpty ? "root" : name
+    }
 
     static func dateString(_ date: Date = Date()) -> String {
         let f = DateFormatter()
@@ -236,23 +256,50 @@ enum Archive {
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
 
+        let cover = videoCoverURL(for: video)
+        try? FileManager.default.createDirectory(at: cover.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+
         let times = [CMTime(value: 0, timescale: 600), CMTime(value: 1, timescale: 30)]
         for time in times {
             if let cg = try? generator.copyCGImage(at: time, actualTime: nil),
-               let data = UIImage(cgImage: cg).pngData() {
-                let cover = video.deletingPathExtension().appendingPathExtension("png")
-                if (try? data.write(to: cover)) != nil { return cover }
+               let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.85) {
+                if (try? data.write(to: cover, options: .atomic)) != nil { return cover }
             }
         }
         return nil
+    }
+
+    /// 视频封面缓存路径（同名 jpg，落在 video/<日期子目录>/）
+    static func videoCoverURL(for video: URL) -> URL {
+        videoCacheRoot
+            .appendingPathComponent(bucket(of: video), isDirectory: true)
+            .appendingPathComponent(video.deletingPathExtension().lastPathComponent)
+            .appendingPathExtension("jpg")
+    }
+
+    /// 确保视频封面存在（缺了就从首帧重抽）
+    static func ensureCover(for video: URL) -> URL? {
+        let dest = videoCoverURL(for: video)
+        if FileManager.default.fileExists(atPath: dest.path) { return dest }
+        return makeCover(for: video)
     }
 
     // MARK: 扫描
 
     /// 扫描归档目录，按时间倒序返回视频 + 照片 + RAW（最多 limit 条）
     static func loadMedia(limit: Int = 60) -> [ReceivedItem] {
+        var result = scanItems(in: root)
+        // 兼容旧数据：以前落在 Documents/归档 的素材仍能在列表里看到（不迁移、不新写）
+        result += scanItems(in: legacyRoot)
+        result.sort { $0.createdAt > $1.createdAt }
+        return Array(result.prefix(limit))
+    }
+
+    /// 扫描某个根目录下的日期子目录，按素材类型收集条目（封面 PNG 会排除）
+    private static func scanItems(in base: URL) -> [ReceivedItem] {
         let fm = FileManager.default
-        guard let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return [] }
+        guard let folders = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return [] }
 
         var result: [ReceivedItem] = []
         for folder in folders where folder.hasDirectoryPath && !folder.lastPathComponent.hasPrefix(".") {
@@ -283,8 +330,14 @@ enum Archive {
 
                 var cover: URL?
                 if kind == .video {
-                    let png = file.deletingPathExtension().appendingPathExtension("png")
-                    cover = fm.fileExists(atPath: png.path) ? png : nil
+                    let cached = videoCoverURL(for: file)
+                    if fm.fileExists(atPath: cached.path) {
+                        cover = cached
+                    } else {
+                        // 旧版把封面 png 放在视频旁边，仍沿用；清理时会顺带删掉
+                        let legacyPNG = file.deletingPathExtension().appendingPathExtension("png")
+                        cover = fm.fileExists(atPath: legacyPNG.path) ? legacyPNG : nil
+                    }
                 } else {
                     let thumb = thumbURL(for: file)
                     cover = fm.fileExists(atPath: thumb.path) ? thumb : nil
@@ -304,8 +357,7 @@ enum Archive {
                 ))
             }
         }
-        result.sort { $0.createdAt > $1.createdAt }
-        return Array(result.prefix(limit))
+        return result
     }
 
     // MARK: 缩略图
@@ -314,7 +366,59 @@ enum Archive {
     static func thumbURL(for file: URL) -> URL {
         var hash: UInt32 = 5381
         for byte in file.path.utf8 { hash = (hash &* 33) ^ UInt32(byte) }
-        return thumbsRoot.appendingPathComponent(String(hash, radix: 16)).appendingPathExtension("jpg")
+        return photoCacheRoot
+            .appendingPathComponent(bucket(of: file), isDirectory: true)
+            .appendingPathComponent(String(hash, radix: 16))
+            .appendingPathExtension("jpg")
+    }
+
+    // MARK: 缓存清理
+
+    /// 按日期子目录做「整桶」清理：素材目录（照片 `YYYY-MM-DD` / 视频 `YYYY-MM-DD_video`）
+    /// 已经不存在时，把对应的缓存子目录整个删掉。
+    /// 只比对目录是否存在，不逐张检查文件，速度快；单个文件被删留下的零散缓存不管。
+    /// 返回被清掉的子目录数量。
+    @discardableResult
+    static func pruneOrphanCaches() -> Int {
+        let fm = FileManager.default
+        var removed = 0
+
+        let mediaFolderExists: (String) -> Bool = { name in
+            fm.fileExists(atPath: root.appendingPathComponent(name, isDirectory: true).path)
+                || fm.fileExists(atPath: legacyRoot.appendingPathComponent(name, isDirectory: true).path)
+        }
+
+        for cacheBase in [photoCacheRoot, videoCacheRoot] {
+            guard let buckets = try? fm.contentsOfDirectory(at: cacheBase, includingPropertiesForKeys: nil) else { continue }
+            for bucketDir in buckets where bucketDir.hasDirectoryPath && !bucketDir.lastPathComponent.hasPrefix(".") {
+                if mediaFolderExists(bucketDir.lastPathComponent) { continue }
+                if (try? fm.removeItem(at: bucketDir)) != nil {
+                    removed += 1
+                    print("🧹 清理失效封面缓存: \(cacheBase.lastPathComponent)/\(bucketDir.lastPathComponent)")
+                }
+            }
+        }
+
+        // 旧版遗留：素材目录里的 .thumbs 缓存，以及视频旁的同名 png 封面
+        for legacyThumbs in [root.appendingPathComponent(".thumbs"), legacyRoot.appendingPathComponent(".thumbs")] {
+            if fm.fileExists(atPath: legacyThumbs.path) { try? fm.removeItem(at: legacyThumbs) }
+        }
+        for base in [root, legacyRoot] {
+            guard let folders = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { continue }
+            for folder in folders where folder.hasDirectoryPath && !folder.lastPathComponent.hasPrefix(".") {
+                guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+                let videoNames = Set(files
+                    .filter { kind(ofExtension: $0.pathExtension) == .video }
+                    .map { $0.deletingPathExtension().lastPathComponent.lowercased() })
+                guard !videoNames.isEmpty else { continue }
+                for f in files where f.pathExtension.lowercased() == "png"
+                    && videoNames.contains(f.deletingPathExtension().lastPathComponent.lowercased()) {
+                    try? fm.removeItem(at: f)
+                }
+            }
+        }
+
+        return removed
     }
 
     /// 确保照片缩略图存在，返回缓存路径。耗时操作，请在后台线程调用。
@@ -328,7 +432,7 @@ enum Archive {
         guard let cg = thumbnailCGImage(for: file, maxPixel: 640) else { return nil }
 
         do {
-            try fm.createDirectory(at: thumbsRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
             print("⚠️ 缩略图目录创建失败: \(error)")
             return nil

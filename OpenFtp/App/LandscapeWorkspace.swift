@@ -14,6 +14,7 @@ struct LandscapeWorkspace: View {
     var body: some View {
         HStack(spacing: 10) {
             PlayerArea(overlayControls: true, cornerRadius: 12)
+                .environmentObject(app.player)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             panel

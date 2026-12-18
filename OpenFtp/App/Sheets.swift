@@ -99,7 +99,8 @@ struct SettingsSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                actionRow("清理缓存", icon: "trash") {
+                // 只清「素材目录已被删除」的封面缓存，不动用户的照片/视频
+                actionRow("清理封面缓存", icon: "trash") {
                     app.clearCache()
                 }
 
@@ -142,7 +143,7 @@ struct SettingsSheet: View {
                         .foregroundStyle(Theme.textTertiary)
                 }
 
-                Text("OpenFtp 以 GPLv3（含 App Store 分发例外）开源。收到的原始素材只保存在本机 Documents/归档，不会上传到任何服务器。")
+                Text("OpenFtp 以 GPLv3（含 App Store 分发例外）开源。收到的原始素材只保存在本机 Documents/FTP（按日期子目录存放），不会上传到任何服务器。")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)

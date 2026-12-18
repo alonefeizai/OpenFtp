@@ -27,7 +27,7 @@ xcodebuild -project OpenFtp.xcodeproj -scheme OpenFtp \
    ```bash
    curl --user a12345678:a12345678 -T sample.mov ftp://<手机IP>:2121/
    ```
-4. 文件会出现在「最近传输」，点开即可播放；系统「文件」App → 我的 iPhone → OpenFtp → `归档` 里也能取走。
+4. 文件会出现在「最近传输」，点开即可播放；系统「文件」App → 我的 iPhone → OpenFtp → `FTP`（按日期建子目录）里也能取走。
 
 真机验证防抖需要带陀螺仪数据的相机原片（索尼 A7C2 / A7M5 / FX30 的 XAVC 原片实测可用）。这类素材体积大、含个人拍摄内容，因此不进仓库，自己放在任意本地目录即可，不参与打包。
 

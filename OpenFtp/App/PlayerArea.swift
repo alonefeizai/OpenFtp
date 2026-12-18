@@ -29,10 +29,39 @@ final class PlayerLayerView: UIView {
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 }
 
+// MARK: - 可旋转画面
+
+/// 把内容按 90° 递增旋转显示：90/270 时先用对调长宽的框排版，
+/// 再旋转放回容器，保证画面等比铺满、不被裁切。
+struct RotatableSurface<Content: View>: View {
+    let degrees: Int
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if degrees % 360 == 0 {
+            content
+        } else {
+            GeometryReader { geo in
+                let swapped = degrees % 180 != 0
+                let box = swapped
+                    ? CGSize(width: geo.size.height, height: geo.size.width)
+                    : geo.size
+                content
+                    .frame(width: box.width, height: box.height)
+                    .rotationEffect(.degrees(Double(degrees)))
+                    .frame(width: geo.size.width, height: geo.size.height)
+            }
+        }
+    }
+}
+
 // MARK: - 播放区
 
 struct PlayerArea: View {
     @EnvironmentObject private var app: AppState
+    /// 2026-12-19：PlayerController 是独立的 ObservableObject，
+    /// 必须单独观察，否则播放/暂停、进度、时间都不会刷新界面
+    @EnvironmentObject private var player: PlayerController
     @State private var dragFraction: Double? = nil
 
     // 2026-12-18：横竖屏切换钮已移到标题行「抖音」左边，播放区不再带全屏/旋转钮
@@ -48,15 +77,17 @@ struct PlayerArea: View {
                 .fill(Color.black)
 
             if let item, item.isVideo {
-                VideoSurface(player: app.player.player)
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                RotatableSurface(degrees: app.previewRotation) {
+                    VideoSurface(player: player.player)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
                 infoOverlay(item)
                 if overlayControls {
                     compactControls
                 } else {
-                    // 竖屏：预览右上角放一枚圆形纯图标「重新处理」，不必展开防抖面板
-                    quickReprocessButton
+                    // 竖屏：预览右上角「静音」+「重新处理」两枚圆形纯图标（横屏右栏另有防抖入口）
+                    topRightButtons
                     bottomControls
                 }
             } else if let item {
@@ -80,11 +111,54 @@ struct PlayerArea: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onTapGesture(count: 2) {
-            if item?.isVideo == true { app.player.toggle() }
+            if item?.isVideo == true { player.toggle() }
         }
     }
 
-    // MARK: 预览右上角「重新处理」（竖屏；横屏右栏已有同名按钮）
+    // MARK: 预览右上角按钮组：静音 + 重新处理（竖屏）
+
+    private var topRightButtons: some View {
+        HStack(spacing: 8) {
+            rotateButton
+            muteButton
+            quickReprocessButton
+        }
+        .padding(.trailing, 10)
+        .padding(.top, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+    }
+
+    /// 预览旋转：点一次顺时针 90°，四个方向循环（竖拍素材想横着看时用）
+    private var rotateButton: some View {
+        Button {
+            app.rotatePreview()
+        } label: {
+            Image(systemName: "rotate.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.95))
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.black.opacity(0.45)))
+                .overlay(Circle().stroke(Color.white.opacity(app.previewRotation == 0 ? 0.22 : 0.5), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("旋转预览画面")
+    }
+
+    /// 静音开关：状态持久化在 UserDefaults，重启后保持
+    private var muteButton: some View {
+        Button {
+            player.toggleMute()
+        } label: {
+            Image(systemName: player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.95))
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.black.opacity(0.45)))
+                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(player.isMuted ? "取消静音" : "静音")
+    }
 
     private var quickReprocessButton: some View {
         Button {
@@ -103,9 +177,6 @@ struct PlayerArea: View {
         }
         .buttonStyle(.plain)
         .disabled(!app.canReprocess)
-        .padding(.trailing, 10)
-        .padding(.top, 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .accessibilityLabel(app.current?.isStabilized == true ? "已是防抖成片，选原片重跑" : "重新处理当前视频")
     }
 
@@ -130,10 +201,11 @@ struct PlayerArea: View {
     private func photoSurface(_ item: ReceivedItem) -> some View {
         ZStack {
             if let image = app.photoPreview {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                RotatableSurface(degrees: app.previewRotation) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                }
             } else {
                 ProgressView()
                     .tint(.white.opacity(0.5))
@@ -168,9 +240,9 @@ struct PlayerArea: View {
             Spacer()
             HStack(spacing: 8) {
                 Button {
-                    app.player.toggle()
+                    player.toggle()
                 } label: {
-                    Image(systemName: app.player.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 26, height: 26)
@@ -178,7 +250,7 @@ struct PlayerArea: View {
                 }
                 .buttonStyle(.plain)
 
-                Text(timeText(app.player.currentTime))
+                Text(timeText(player.currentTime))
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.75))
                     .frame(width: 32, alignment: .leading)
@@ -186,7 +258,7 @@ struct PlayerArea: View {
                 progressBar
                     .frame(height: 18)
 
-                Text("\(Int((dragFraction ?? app.player.progress) * 100))%")
+                Text("\(Int((dragFraction ?? player.progress) * 100))%")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.75))
                     .frame(width: 30, alignment: .trailing)
@@ -211,9 +283,9 @@ struct PlayerArea: View {
             Spacer()
 
             Button {
-                app.player.toggle()
+                player.toggle()
             } label: {
-                Image(systemName: app.player.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 46, height: 46)
@@ -222,14 +294,14 @@ struct PlayerArea: View {
             .buttonStyle(.plain)
 
             HStack(spacing: 10) {
-                Text(timeText(app.player.currentTime))
+                Text(timeText(player.currentTime))
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.7))
                     .frame(width: 34, alignment: .leading)
 
                 progressBar
 
-                Text("\(Int((dragFraction ?? app.player.progress) * 100))%")
+                Text("\(Int((dragFraction ?? player.progress) * 100))%")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.7))
                     .frame(width: 32, alignment: .trailing)
@@ -241,7 +313,7 @@ struct PlayerArea: View {
 
     private var progressBar: some View {
         GeometryReader { geo in
-            let value = dragFraction ?? app.player.progress
+            let value = dragFraction ?? player.progress
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.22)).frame(height: 2)
                 Capsule().fill(Theme.running).frame(width: max(2, geo.size.width * value), height: 2)
@@ -257,7 +329,7 @@ struct PlayerArea: View {
                     }
                     .onEnded { gesture in
                         let fraction = min(max(gesture.location.x / geo.size.width, 0), 1)
-                        app.player.seek(toFraction: fraction)
+                        player.seek(toFraction: fraction)
                         dragFraction = nil
                     }
             )

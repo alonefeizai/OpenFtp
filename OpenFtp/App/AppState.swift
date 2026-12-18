@@ -214,7 +214,9 @@ final class AppState: ObservableObject {
         if let current {
             await loadMedia(for: current.id)
             if current.isVideo {
-                player.load(current.url)
+                // 2026-12-19：冷启动不自动播放，先加载到暂停状态（首帧仍可见）；
+                // 只有新收到的视频才自动播放（见 ingest / 防抖成片分支）
+                player.load(current.url, autoplay: false)
             } else {
                 player.load(nil)      // 静图不播
             }
@@ -303,14 +305,15 @@ final class AppState: ObservableObject {
 
     /// 缩略图缺失的照片/RAW，后台逐个补，补好一条刷新一条
     private func prepareMissingThumbs() {
-        let pending = items.filter { !$0.isVideo && $0.coverURL == nil }
+        // 照片补缩略图；视频缺封面（缓存被系统回收或旧版没抽过）时补抽首帧
+        let pending = items.filter { $0.coverURL == nil }
         guard !pending.isEmpty else { return }
         thumbTask?.cancel()
         thumbTask = Task { [weak self] in
             for item in pending {
                 if Task.isCancelled { return }
                 let url = await Task.detached(priority: .utility) {
-                    Archive.ensureThumb(for: item.url)
+                    item.isVideo ? Archive.ensureCover(for: item.url) : Archive.ensureThumb(for: item.url)
                 }.value
                 guard let url else { continue }
                 guard let self else { return }
@@ -451,6 +454,18 @@ final class AppState: ObservableObject {
 
     // MARK: - 提示
 
+    // MARK: - 预览旋转
+
+    /// 预览画面旋转角度（0/90/180/270），持久化：退出重进仍保持
+    @Published var previewRotation: Int = UserDefaults.standard.integer(forKey: "preview.rotationDegrees")
+
+    /// 每次顺时针转 90°，转四次回到原方向
+    func rotatePreview() {
+        previewRotation = ((previewRotation % 360) + 90) % 360
+        UserDefaults.standard.set(previewRotation, forKey: "preview.rotationDegrees")
+        showToast("预览旋转 \(previewRotation)°")
+    }
+
     func showToast(_ text: String) {
         toast = text
         toastTask?.cancel()
@@ -461,13 +476,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 2026-12-19：清理按钮改为只清「失效的封面缓存」——
+    /// 按日期子目录整体比对，素材目录已删除的才清缓存，不再动手删用户的照片/视频。
     func clearCache() {
-        let fm = FileManager.default
-        try? fm.removeItem(at: Archive.root)
-        items = []
-        currentID = nil
-        photoPreview = nil
-        player.load(nil)
-        showToast("归档缓存已清理")
+        let removed = Archive.pruneOrphanCaches()
+        Task { await reload() }
+        if removed > 0 {
+            showToast("已清理 \(removed) 个失效封面缓存")
+        } else {
+            showToast("封面缓存均有效，无需清理")
+        }
     }
 }

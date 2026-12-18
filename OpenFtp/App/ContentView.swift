@@ -154,6 +154,7 @@ struct ContentView: View {
             ServiceCard(expanded: $cardExpanded)
 
             PlayerArea()
+                .environmentObject(app.player)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // 胶囊已上移到标题行；原位置改放「最近传输」，与横屏右栏同一组件
