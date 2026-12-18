@@ -208,9 +208,10 @@ struct ContentView: View {
         }
     }
 
-    private var wifiOK: Bool { app.ftp.networkMonitor.isWiFiConnected }
+    private var wifiOK: Bool { app.ftp.networkMonitor.isLocalNetworkReady }
 
     private var wifiText: String {
+        if app.ftp.networkMonitor.isPersonalHotspot { return "个人热点已开启" }
         if let ssid = app.ftp.networkMonitor.currentSSID, !ssid.isEmpty {
             return "WiFi 已连接 · \(ssid)"
         }

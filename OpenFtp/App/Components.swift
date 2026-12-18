@@ -115,7 +115,7 @@ struct ServiceCard: View {
 
                         Button {
                             if running {
-                                app.ftp.stopServerWithTimeout()
+                                app.ftp.stopServerWithTimeout(byUser: true)
                             } else {
                                 Task { await app.ftp.startServer() }
                             }

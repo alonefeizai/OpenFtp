@@ -221,6 +221,8 @@ class NetworkMonitor: ObservableObject {
     private var networkDownTicks = 0
     /// 记录「这次停服是网络原因导致的」，网络恢复后据此自动把服务拉起来。
     private var stoppedByNetworkLoss = false
+    /// 自动拉起节流：网络状态每 2 秒刷新一次，避免同一轮反复调用 startServer
+    private var lastAutoStartAttempt = Date.distantPast
     /// 诊断日志节流时间戳（每 5 秒最多一条网络状态日志）
 
     /// 获取当前 WiFi SSID（双路径：CNCopyCurrentNetworkInfo 需 entitlement；失败时用
@@ -288,9 +290,14 @@ class NetworkMonitor: ObservableObject {
         // availableInterfaces 反映所有已连接接口（含无外网的相机热点），不受默认路径影响。
         let isWiFi = path.status == .satisfied && path.availableInterfaces.contains { $0.type == .wifi }
         let newIP = self.getIPAddress()
+        // 热点接口（bridge100/ap0）可能先于 IPv4 出现：此时也算局域网就绪，
+        // 否则「开热点后服务不自动回来」的窗口会一直存在（2026-12-19）
+        let hasHotspotIf = self.hasHotspotInterface()
+        // 本机局域网是否就绪：有 IP，或热点接口已经建好
+        let localReady = (newIP != nil) || hasHotspotIf
         // 个人热点判定：本机拿到 172.20.10.x（iPhone 热点固定网关 .1）即说明自己就是热点主机。
         // 此时 WiFi 处于 AP 模式，NWPath 不报 .wifi 接口，需靠网段兜底（2026-11-21）
-        let isHotspot = newIP?.hasPrefix("172.20.10.") ?? false
+        let isHotspot = (newIP?.hasPrefix("172.20.10.") ?? false) || hasHotspotIf
         DispatchQueue.main.async {
             self.isConnected = isNetworkConnected
             self.isWiFiConnected = isWiFi
@@ -307,7 +314,10 @@ class NetworkMonitor: ObservableObject {
                 self.currentSSID = nil
             }
 
-            if !isNetworkConnected {
+            // 2026-12-19：停服判据改成「本机局域网是否就绪」。
+            // 蜂窝在线不代表 FTP 可达——之前 Wi-Fi 关掉后 isConnected 仍是 true，
+            // 服务会挂着"服务中"却没有地址，用户看到的却是「没关、也连不上」。
+            if !localReady {
                 // 27.65.66：去抖（详见 networkDownTicks 注释）。
                 // 只有「连续 3 次都不通 + 没有正在传的文件 + 没有启动/停止操作在跑」才停服，
                 // 单次 2 秒的路径抖动不再把端口拆掉。
@@ -327,22 +337,28 @@ class NetworkMonitor: ObservableObject {
                 }
             } else {
                 self.networkDownTicks = 0
-                // 网络恢复：如果上次是被网络断掉停的服，自动拉回来（用户手动停服不在此列）
-                if self.stoppedByNetworkLoss {
-                    self.stoppedByNetworkLoss = false
-                    let autoStart = (UserDefaults.standard.object(forKey: "ftpAutoStart") as? Bool) ?? true
-                    let running = self.ftpService?.isRunning ?? false
-                    let busy = self.ftpService?.isOperationInProgress ?? false
-                    if autoStart, !running, !busy {
-                        print("🌐 网络已恢复，自动重启 FTP 服务器")
-                        Task { await self.ftpService?.startServer() }
-                    }
+                self.stoppedByNetworkLoss = false
+                // 2026-12-19：不再只看「上次是不是被网络断的」。
+                // 后台冻结停服、回前台时热点还没起、热点比启动晚几秒拿到 IP，
+                // 都会让服务停在「已停止」且没有人再拉它。
+                // 现在的规则：局域网就绪（有 IP 或热点接口）+ 服务没跑 + 用户没手动停
+                // + App 在前台 + 5 秒内没试过 → 自动拉起。
+                let autoStart = (UserDefaults.standard.object(forKey: "ftpAutoStart") as? Bool) ?? true
+                let running = self.ftpService?.isRunning ?? false
+                let busy = self.ftpService?.isOperationInProgress ?? false
+                let userStopped = self.ftpService?.userStoppedByUser ?? false
+                let appActive = UIApplication.shared.applicationState == .active
+                let throttled = Date().timeIntervalSince(self.lastAutoStartAttempt) < 5
+                if autoStart, localReady, !running, !busy, !userStopped, appActive, !throttled {
+                    self.lastAutoStartAttempt = Date()
+                    print("🌐 局域网已就绪（\(newIP ?? "热点接口")），自动拉起 FTP 服务器")
+                    Task { await self.ftpService?.startServer() }
                 }
             }
             // 注意：IP 暂时为 nil（热点桥接重建/APIPA 瞬间）不停止服务器——
             // 否则热点刚打开时 IP 在 172.20.10.1 与 nil 间抖动，服务器刚启动就被停，
             // 并与启动逻辑竞争导致 isOperationInProgress 卡住（"忽略启动请求"）
-            self.ftpService?.updateServerAddress(isWiFiConnected: isNetworkConnected)
+            self.ftpService?.updateServerAddress(isLocalNetworkReady: localReady)
         }
     }
     
@@ -355,6 +371,21 @@ class NetworkMonitor: ObservableObject {
     // 新增：公开方法，外部可以立即获取当前真实 IP（不依赖 Published 的延迟）
     func getCurrentIP() -> String? {
         return getIPAddress()
+    }
+
+    /// 本机是否已存在热点桥接接口（bridge100 / ap0）。
+    /// iPhone 开热点时 IPv4 可能晚于接口创建几秒才分配，用它判断「热点已开」。
+    fileprivate func hasHotspotInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let ifa = cur?.pointee {
+            let name = String(cString: ifa.ifa_name)
+            if name == "bridge100" || name == "ap0" { return true }
+            cur = ifa.ifa_next
+        }
+        return false
     }
 
     fileprivate func getIPAddress() -> String? {
@@ -2315,6 +2346,8 @@ final class FTPService: ObservableObject {
     // MARK: - 公开状态
     @Published private(set) var isRunning = false
     @Published private(set) var serverAddress: String?
+    /// 用户手动点了「停止服务」：网络变化时不再自动拉起，直到用户自己点「开始服务」
+    @Published private(set) var userStoppedByUser = false
 
     // 1. 最终保存到相册/磁盘的 LUT 视频（UI 播放时使用）
     @Published private(set) var lastSavedLUTVideoURL: URL?
@@ -2947,13 +2980,13 @@ final class FTPService: ObservableObject {
         }
     }
     
-    func updateServerAddress(isWiFiConnected: Bool) {
+    func updateServerAddress(isLocalNetworkReady: Bool) {
         DispatchQueue.main.async {
-            if isWiFiConnected, let ipAddress = self.networkMonitor.ipAddress {
+            if isLocalNetworkReady, let ipAddress = self.networkMonitor.ipAddress {
                 self.serverAddress = ipAddress
-            } else if !isWiFiConnected {
+            } else if !isLocalNetworkReady {
                 self.serverAddress = nil
-                print("⚠️ [\(Date().timeIntervalSince1970)] 无效 IP，WiFi: \(isWiFiConnected)")
+                print("⚠️ [\(Date().timeIntervalSince1970)] 无效 IP，局域网就绪: \(isLocalNetworkReady)")
             } else if let old = self.serverAddress, !old.hasPrefix("172.20.10.") {
                 // 网络仍连接但 IP 暂时为 nil：仅热点网段（172.20.10.x，IP 固定）保留旧地址等待恢复；
                 // 其他网段（真正 WiFi 切换）IP 丢失时清空，避免 227 被动模式返回旧网络 IP
@@ -3032,6 +3065,8 @@ final class FTPService: ObservableObject {
     }
 
     func startServer() async {
+        // 任何一次显式启动（按钮/自动拉起/回前台）都视为「用户要它跑」，清掉手动停标记
+        await MainActor.run { self.userStoppedByUser = false }
         // 单飞保护：热点自动启动/自动重启/用户按钮都可能并发调用 startServer，
         // 不加锁会导致两个 listener 同时绑定同一端口（Address already in use）且引用互相覆盖泄漏
         serverStartLock.lock()
@@ -3046,14 +3081,20 @@ final class FTPService: ObservableObject {
         }
         
         // 等待网络状态稳定：实时枚举接口（不依赖 pathUpdateHandler 回调，热点 IP 从无到有时可能不触发回调）
+        // 只看本机有没有局域网/热点地址：isConnected 会把蜂窝算进来，
+        // 之前 Wi-Fi 关掉、热点还没起来时，这里会白等 30 秒再放弃（2026-12-19）
         var liveIP: String?
-        for attempt in 1...30 {
+        for attempt in 1...8 {
             liveIP = networkMonitor.getCurrentIP()
-            if networkMonitor.isConnected, liveIP != nil {
-                break
-            }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            if attempt == 30 {
+            if liveIP != nil { break }
+            if attempt < 8 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+        }
+        if liveIP == nil {
+            if networkMonitor.hasHotspotInterface() {
+                // 热点已开、IPv4 还没分配：先按固定网关地址开监听（listener 绑全接口，不影响收片）
+                liveIP = "172.20.10.1"
+                print("🌐 [\(Date().timeIntervalSince1970)] 热点接口已在但 IPv4 未分配，先用 172.20.10.1 开监听")
+            } else {
                 print("❌ [\(Date().timeIntervalSince1970)] 无有效网络")
                 await MainActor.run {
                     ToastManager.shared.showToast(message: "无有效网络连接，请检查热点设置")
@@ -3233,7 +3274,11 @@ final class FTPService: ObservableObject {
         }
     }
     
-    func stopServerWithTimeout(timeout: TimeInterval = 2.0) {
+    func stopServerWithTimeout(timeout: TimeInterval = 2.0, byUser: Bool = false) {
+        if byUser {
+            // 先落标记，避免停服过程中网络状态刷新又把服务拉起来
+            DispatchQueue.main.async { self.userStoppedByUser = true }
+        }
         guard isRunning || isOperationInProgress else {
             print("📡 FTP 服务器未运行")
             return
