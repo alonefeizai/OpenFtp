@@ -1,0 +1,10 @@
+.DS_Store
+build/
+buildDerivedData/
+GyroflowFFI/target/
+Frameworks/GyroflowCore.xcframework/
+*.bak*
+*.xcuserstate
+xcuserdata/
+APPSTORE-2.1-REPLY.md
+APPSTORE-SUBMISSION.md

@@ -1,0 +1,20 @@
+[package]
+name = "gyroflow_ffi"
+version = "0.1.0"
+authors = ["LutFTP"]
+edition = "2021"
+
+[lib]
+name = "gyroflow_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+gyroflow-core = { path = "../gyroflow-master/src/core" }
+
+# ─── 依赖来源说明（2026-12-18 升级 gyroflow core 1.7.1）───
+# core 1.7.1 需要 telemetry-parser rev 8b3a550 的新 API（segment_table 等），
+# 旧的本地 path 补丁（deps/telemetry-parser，对应 1.6.3）已不再适用，故注释掉。
+# 构建前提：可访问 GitHub（若本机 git 配了失效代理，构建时用
+#   GIT_CONFIG_* 覆盖 http.proxy 并加 --config 'http.proxy=""'）。
+# [patch."https://github.com/AdrianEddy/telemetry-parser.git"]
+# telemetry-parser = { path = "../deps/telemetry-parser" }
