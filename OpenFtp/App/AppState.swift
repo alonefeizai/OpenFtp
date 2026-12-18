@@ -260,9 +260,17 @@ final class AppState: ObservableObject {
                 }
                 showToast("已收到 \(item.name) · \(item.sizeText)")
             } else {
-                // 照片不抢当前预览位（避免连拍把正在看的视频刷掉）；本来空着才顶上
-                if currentID == nil { currentID = item.id }
-                await loadMedia(for: item.id)
+                // 2026-12-19：新到的照片也自动显示到预览位（原来是「预览位空着才顶上」）。
+                // 防抖处理中仍保持旧规则，避免处理画面被新照片顶掉。
+                let canTakePreview = !isProcessing || currentID == nil
+                if canTakePreview {
+                    currentID = item.id
+                    photoPreview = nil
+                    player.load(nil)          // 静图不播
+                }
+                if currentID == item.id {
+                    await loadMedia(for: item.id)
+                }
                 showToast("已收到 \(item.name) · \(item.formatLabel) · \(item.sizeText)")
                 prepareMissingThumbs()
             }

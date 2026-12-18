@@ -250,33 +250,49 @@ struct RecentStrip: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 // 全部条目横向滑动；右侧渐隐提示「还能右滑」，滑到底自动消失（探针在 LazyHStack 末尾）
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(items) { item in
-                            Button {
-                                app.select(item)
-                            } label: {
-                                Thumb(item: item, selected: item.id == app.current?.id, size: thumbSize)
+                // 2026-12-19：新素材到达时自动把缩略图条拉回第一张（最新一条），
+                // 不再停留在用户上次滑到的旧位置。
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 8) {
+                            ForEach(items) { item in
+                                Button {
+                                    app.select(item)
+                                } label: {
+                                    Thumb(item: item, selected: item.id == app.current?.id, size: thumbSize)
+                                }
+                                .buttonStyle(.plain)
+                                .id(item.id)
                             }
-                            .buttonStyle(.plain)
+                            Color.clear
+                                .frame(width: 1, height: 1)
+                                .onAppear { reachedEnd = true }
+                                .onDisappear { reachedEnd = false }
                         }
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .onAppear { reachedEnd = true }
-                            .onDisappear { reachedEnd = false }
+                        .padding(.trailing, 2)
                     }
-                    .padding(.trailing, 2)
-                }
-                .frame(height: thumbSize)   // LazyHStack 没有固有高度，必须钉死，否则会撑满剩余空间
-                .overlay(alignment: .trailing) {
+                    .frame(height: thumbSize)   // LazyHStack 没有固有高度，必须钉死，否则会撑满剩余空间
+                    .onAppear {
+                        if let first = items.first?.id {
+                            proxy.scrollTo(first, anchor: .leading)
+                        }
+                    }
+                    .onChange(of: items.first?.id) { _, newValue in
+                        guard let newValue else { return }
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(newValue, anchor: .leading)
+                        }
+                    }
+                    .overlay(alignment: .trailing) {
                     if !reachedEnd {
                         LinearGradient(
                             colors: [Theme.background.opacity(0), Theme.background],
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: 28)
-                        .allowsHitTesting(false)
+                            .frame(width: 28)
+                            .allowsHitTesting(false)
+                        }
                     }
                 }
             }
